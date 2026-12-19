@@ -16,55 +16,67 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_KEYSTORE_FILE: "@sederarakoto__LifeArtStaff.jks"
+
     steps:
-      # 1. Maka ny projet ao amin'ny GitHub
+
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Mametraka Node.js 22
+      # 2. Setup Node.js 22
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
-      # 3. Mametraka Java 17
+      # 3. Setup Java 17
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      # 4. Mametraka Android SDK
+      # 4. Setup Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
-      # 5. Mametraka dependencies
+      # 5. Install npm dependencies
       - name: Install npm dependencies
         run: npm ci
 
-      # 6. Manamarina Expo
+      # 6. Verify Expo configuration
       - name: Verify Expo configuration
         run: |
+          set -e
           npx expo --version
           npx expo config --type public
 
-      # 7. Mamorona Android native project
+      # 7. Generate Android native project
       - name: Generate Android native project
-        run: npx expo prebuild --platform android --no-install --non-interactive
-
-      # 8. Mametraka Android keystore sy manamboatra signing
-      - name: Configure Android release signing
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -e
+          npx expo prebuild \
+            --platform android \
+            --no-install \
+            --non-interactive
+
+      # 8. Configure Android release signing
+      - name: Configure Android release signing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking Android signing secrets..."
 
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || \
              [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || \
@@ -74,25 +86,41 @@ jobs:
             exit 1
           fi
 
-          echo "$ANDROID_KEYSTORE_BASE64" \
-            | base64 --decode > android/app/upload-keystore.jks
+          KEYSTORE_PATH="android/app/$ANDROID_KEYSTORE_FILE"
 
-          if [ ! -s android/app/upload-keystore.jks ]; then
+          if [ ! -d android/app ]; then
+            echo "ERROR: android/app directory not found."
+            exit 1
+          fi
+
+          echo "Decoding Android keystore..."
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" \
+            | base64 --decode > "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
             echo "ERROR: Keystore file is empty."
             exit 1
           fi
 
           echo "Keystore decoded successfully."
 
-          cat >> android/gradle.properties <<EOF
+          # Verify keystore password and alias
+          echo "Verifying keystore credentials..."
 
-          MYAPP_UPLOAD_STORE_FILE=upload-keystore.jks
-          MYAPP_UPLOAD_KEY_ALIAS=$ANDROID_KEY_ALIAS
-          MYAPP_UPLOAD_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD
-          MYAPP_UPLOAD_KEY_PASSWORD=$ANDROID_KEY_PASSWORD
-          EOF
+          if ! keytool -list \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" \
+            > /dev/null 2>&1; then
 
-          # Manamboatra signing configuration ao amin'ny build.gradle
+            echo "ERROR: Invalid keystore password or alias."
+            exit 1
+          fi
+
+          echo "Keystore password and alias verified."
+
+          # Configure Gradle release signing
           python3 - <<'PY'
           from pathlib import Path
           import re
@@ -100,14 +128,16 @@ jobs:
           path = Path("android/app/build.gradle")
 
           if not path.exists():
-              raise RuntimeError("android/app/build.gradle not found")
+              raise RuntimeError(
+                  "android/app/build.gradle not found"
+              )
 
           content = path.read_text()
 
-          def matching_brace(text, opening_brace):
+          def matching_brace(text, opening):
               depth = 0
 
-              for i in range(opening_brace, len(text)):
+              for i in range(opening, len(text)):
                   if text[i] == "{":
                       depth += 1
                   elif text[i] == "}":
@@ -118,23 +148,32 @@ jobs:
 
               raise RuntimeError("Unclosed Gradle block")
 
-          def locate_block(text, pattern, start=0):
-              match = re.search(pattern, text[start:])
+          def locate_block(text, pattern, start=0, limit=None):
+              if limit is None:
+                  limit = len(text)
+
+              match = re.search(pattern, text[start:limit])
 
               if not match:
                   return None
 
               block_start = start + match.start()
-              opening = text.find("{", block_start)
+              opening = text.find("{", block_start, limit)
 
               if opening == -1:
-                  raise RuntimeError("Opening brace not found: " + pattern)
+                  raise RuntimeError(
+                      "Opening brace not found: " + pattern
+                  )
 
               closing = matching_brace(text, opening)
 
+              if closing > limit:
+                  raise RuntimeError(
+                      "Gradle block exceeds parent block"
+                  )
+
               return block_start, opening, closing
 
-          # Mitady android block
           android_block = locate_block(
               content,
               r"\bandroid\s*\{"
@@ -143,55 +182,66 @@ jobs:
           if not android_block:
               raise RuntimeError("android block not found")
 
-          # Mitady signingConfigs
-          signing_block = locate_block(
-              content,
-              r"\bsigningConfigs\s*\{",
-              android_block[1]
-          )
-
-          release_signing = """
+          signing_code = """
                   release {
-                      storeFile file(MYAPP_UPLOAD_STORE_FILE)
-                      storePassword MYAPP_UPLOAD_STORE_PASSWORD
-                      keyAlias MYAPP_UPLOAD_KEY_ALIAS
-                      keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                      storeFile file(System.getenv("ANDROID_KEYSTORE_FILE"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
                   }
           """
 
+          # Locate signingConfigs
+          signing_block = locate_block(
+              content,
+              r"\bsigningConfigs\s*\{",
+              android_block[1] + 1,
+              android_block[2]
+          )
+
           if signing_block:
-              signing_content = content[
-                  signing_block[1] + 1:signing_block[2]
-              ]
+              release_signing = locate_block(
+                  content,
+                  r"\brelease\s*\{",
+                  signing_block[1] + 1,
+                  signing_block[2]
+              )
 
-              if not re.search(r"\brelease\s*\{", signing_content):
-                  insert_at = signing_block[2]
-
+              if release_signing:
                   content = (
-                      content[:insert_at]
+                      content[:release_signing[1] + 1]
                       + "\n"
-                      + release_signing
-                      + "\n    "
-                      + content[insert_at:]
+                      + signing_code
+                      + "\n                "
+                      + content[release_signing[2]:]
+                  )
+              else:
+                  content = (
+                      content[:signing_block[2]]
+                      + "\n"
+                      + signing_code
+                      + "\n            "
+                      + content[signing_block[2]:]
                   )
 
           else:
               build_types = locate_block(
                   content,
                   r"\bbuildTypes\s*\{",
-                  android_block[1]
+                  android_block[1] + 1,
+                  android_block[2]
               )
 
               if not build_types:
                   raise RuntimeError("buildTypes block not found")
 
-              new_signing_block = """
+              new_signing = """
               signingConfigs {
                   release {
-                      storeFile file(MYAPP_UPLOAD_STORE_FILE)
-                      storePassword MYAPP_UPLOAD_STORE_PASSWORD
-                      keyAlias MYAPP_UPLOAD_KEY_ALIAS
-                      keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                      storeFile file(System.getenv("ANDROID_KEYSTORE_FILE"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
                   }
               }
 
@@ -199,11 +249,11 @@ jobs:
 
               content = (
                   content[:build_types[0]]
-                  + new_signing_block
+                  + new_signing
                   + content[build_types[0]:]
               )
 
-          # Mitady indray ny android sy buildTypes
+          # Locate android and buildTypes again
           android_block = locate_block(
               content,
               r"\bandroid\s*\{"
@@ -212,72 +262,77 @@ jobs:
           build_types = locate_block(
               content,
               r"\bbuildTypes\s*\{",
-              android_block[1]
+              android_block[1] + 1,
+              android_block[2]
           )
 
           if not build_types:
               raise RuntimeError("buildTypes block not found")
 
-          # Mitady release ao anatin'ny buildTypes
+          # Locate release inside buildTypes
           release_block = locate_block(
               content,
               r"\brelease\s*\{",
-              build_types[1] + 1
+              build_types[1] + 1,
+              build_types[2]
           )
 
-          if not release_block or release_block[2] > build_types[2]:
+          if not release_block:
               raise RuntimeError(
                   "Release block not found inside buildTypes"
               )
 
-          release_content = content[
+          release_body = content[
               release_block[1] + 1:release_block[2]
           ]
 
-          signing_line = re.search(
-              r"(?m)^[ \t]*signingConfig\s+.*$",
-              release_content
+          # Remove previous signingConfig declarations
+          release_body = re.sub(
+              r"(?m)^[ \t]*signingConfig\s+.*(?:\r?\n|$)",
+              "",
+              release_body
           )
 
-          if signing_line:
-              release_content = (
-                  release_content[:signing_line.start()]
-                  + "            signingConfig signingConfigs.release"
-                  + release_content[signing_line.end():]
-              )
-          else:
-              release_content = (
-                  "\n            signingConfig signingConfigs.release"
-                  + release_content
-              )
+          release_body = (
+              "\n            signingConfig signingConfigs.release\n"
+              + release_body
+          )
 
           content = (
               content[:release_block[1] + 1]
-              + release_content
+              + release_body
               + content[release_block[2]:]
           )
 
           path.write_text(content)
 
-          print("Android release signing configured successfully.")
+          print("Release signing configured successfully.")
           PY
 
-          # Manamarina fa tafapetraka ny signing configuration
-          grep -q "signingConfigs.release" android/app/build.gradle
+          # Verify signing configuration
+          grep -q "signingConfigs.release" \
+            android/app/build.gradle
 
-          echo "Android release signing verified successfully."
+          grep -q "ANDROID_KEYSTORE_PASSWORD" \
+            android/app/build.gradle
+
+          echo "Android release signing verified."
 
       # 9. Build Production Standalone APK
       - name: Build LifeArtStaff Production APK
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd android
+
           chmod +x gradlew
 
           ./gradlew assembleRelease \
             --no-daemon \
             --stacktrace
 
-      # 10. Manamarina APK
+      # 10. Verify Production APK
       - name: Verify Production APK
         run: |
           set -e
@@ -285,8 +340,11 @@ jobs:
           APK="android/app/build/outputs/apk/release/app-release.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: Production APK not found!"
-            find android/app/build/outputs/apk -type f || true
+            echo "ERROR: Production APK not found."
+
+            find android/app/build/outputs \
+              -type f || true
+
             exit 1
           fi
 
@@ -296,43 +354,55 @@ jobs:
 
           ls -lh "$APK"
 
-      # 11. Manamarina APK signature
+      # 11. Verify APK signature
       - name: Verify APK signature
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           APK="android/app/build/outputs/apk/release/app-release.apk"
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
-            -name apksigner -type f | sort -V | tail -n 1)
+            -name apksigner \
+            -type f | sort -V | tail -n 1)
 
           if [ -z "$APKSIGNER" ]; then
             echo "ERROR: apksigner not found."
             exit 1
           fi
 
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          "$APKSIGNER" verify \
+            --verbose \
+            --print-certs \
+            "$APK"
 
           echo "APK signature verification successful."
 
-      # 12. Manamarina JavaScript bundle
+      # 12. Verify standalone JavaScript bundle
       - name: Verify standalone JavaScript bundle
         run: |
           set -e
 
           APK="android/app/build/outputs/apk/release/app-release.apk"
 
-          unzip -l "$APK" | grep "assets/index.android.bundle"
+          if ! unzip -l "$APK" \
+            | grep -F "assets/index.android.bundle"; then
+
+            echo "ERROR: JavaScript bundle not found."
+            exit 1
+          fi
 
           echo "Standalone JavaScript bundle verified."
 
-      # 13. Manala keystore amin'ny runner
+      # 13. Cleanup signing credentials
       - name: Cleanup signing credentials
         if: always()
         run: |
-          rm -f android/app/upload-keystore.jks
+          rm -f "android/app/@sederarakoto__LifeArtStaff.jks"
 
-      # 14. Mitahiry APK ao amin'ny GitHub Artifacts
+          echo "Signing credentials cleaned up."
+
+      # 14. Upload Production APK
       - name: Upload LifeArtStaff Production APK
         uses: actions/upload-artifact@v4
         with:
