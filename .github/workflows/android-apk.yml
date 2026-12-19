@@ -42,45 +42,21 @@ jobs:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
-      # 5. Mametraka Gradle cache
-      - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
-      # 6. Mametraka dependencies
+      # 5. Mametraka dependencies
       - name: Install npm dependencies
         run: npm ci
 
-      # 7. Manamarina Expo configuration
+      # 6. Manamarina Expo
       - name: Verify Expo configuration
         run: |
           npx expo --version
           npx expo config --type public
-          npm ls expo-dev-client || true
 
-      # 8. Mamorona Android native project
+      # 7. Mamorona Android native project
       - name: Generate Android native project
-        run: |
-          npx expo prebuild --platform android --no-install --non-interactive
+        run: npx expo prebuild --platform android --no-install --non-interactive
 
-      # 9. Manamarina Android release configuration
-      - name: Verify Android release configuration
-        run: |
-          set -e
-
-          if [ ! -f android/app/build.gradle ]; then
-            echo "ERROR: Android build.gradle not found."
-            exit 1
-          fi
-
-          if ! grep -q "signingConfigs.release" android/app/build.gradle; then
-            echo "ERROR: Release signing configuration not found."
-            echo "Configure release signing in android/app/build.gradle."
-            exit 1
-          fi
-
-          echo "Android release configuration found."
-
-      # 10. Mametraka Android Keystore
+      # 8. Mametraka Android keystore sy manamboatra signing
       - name: Configure Android release signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -106,6 +82,8 @@ jobs:
             exit 1
           fi
 
+          echo "Keystore decoded successfully."
+
           cat >> android/gradle.properties <<EOF
 
           MYAPP_UPLOAD_STORE_FILE=upload-keystore.jks
@@ -114,9 +92,182 @@ jobs:
           MYAPP_UPLOAD_KEY_PASSWORD=$ANDROID_KEY_PASSWORD
           EOF
 
-          echo "Android signing credentials configured."
+          # Manamboatra signing configuration ao amin'ny build.gradle
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-      # 11. Build Production Standalone APK
+          path = Path("android/app/build.gradle")
+
+          if not path.exists():
+              raise RuntimeError("android/app/build.gradle not found")
+
+          content = path.read_text()
+
+          def matching_brace(text, opening_brace):
+              depth = 0
+
+              for i in range(opening_brace, len(text)):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+
+                      if depth == 0:
+                          return i
+
+              raise RuntimeError("Unclosed Gradle block")
+
+          def locate_block(text, pattern, start=0):
+              match = re.search(pattern, text[start:])
+
+              if not match:
+                  return None
+
+              block_start = start + match.start()
+              opening = text.find("{", block_start)
+
+              if opening == -1:
+                  raise RuntimeError("Opening brace not found: " + pattern)
+
+              closing = matching_brace(text, opening)
+
+              return block_start, opening, closing
+
+          # Mitady android block
+          android_block = locate_block(
+              content,
+              r"\bandroid\s*\{"
+          )
+
+          if not android_block:
+              raise RuntimeError("android block not found")
+
+          # Mitady signingConfigs
+          signing_block = locate_block(
+              content,
+              r"\bsigningConfigs\s*\{",
+              android_block[1]
+          )
+
+          release_signing = """
+                  release {
+                      storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                      storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                      keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                      keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                  }
+          """
+
+          if signing_block:
+              signing_content = content[
+                  signing_block[1] + 1:signing_block[2]
+              ]
+
+              if not re.search(r"\brelease\s*\{", signing_content):
+                  insert_at = signing_block[2]
+
+                  content = (
+                      content[:insert_at]
+                      + "\n"
+                      + release_signing
+                      + "\n    "
+                      + content[insert_at:]
+                  )
+
+          else:
+              build_types = locate_block(
+                  content,
+                  r"\bbuildTypes\s*\{",
+                  android_block[1]
+              )
+
+              if not build_types:
+                  raise RuntimeError("buildTypes block not found")
+
+              new_signing_block = """
+              signingConfigs {
+                  release {
+                      storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                      storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                      keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                      keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                  }
+              }
+
+          """
+
+              content = (
+                  content[:build_types[0]]
+                  + new_signing_block
+                  + content[build_types[0]:]
+              )
+
+          # Mitady indray ny android sy buildTypes
+          android_block = locate_block(
+              content,
+              r"\bandroid\s*\{"
+          )
+
+          build_types = locate_block(
+              content,
+              r"\bbuildTypes\s*\{",
+              android_block[1]
+          )
+
+          if not build_types:
+              raise RuntimeError("buildTypes block not found")
+
+          # Mitady release ao anatin'ny buildTypes
+          release_block = locate_block(
+              content,
+              r"\brelease\s*\{",
+              build_types[1] + 1
+          )
+
+          if not release_block or release_block[2] > build_types[2]:
+              raise RuntimeError(
+                  "Release block not found inside buildTypes"
+              )
+
+          release_content = content[
+              release_block[1] + 1:release_block[2]
+          ]
+
+          signing_line = re.search(
+              r"(?m)^[ \t]*signingConfig\s+.*$",
+              release_content
+          )
+
+          if signing_line:
+              release_content = (
+                  release_content[:signing_line.start()]
+                  + "            signingConfig signingConfigs.release"
+                  + release_content[signing_line.end():]
+              )
+          else:
+              release_content = (
+                  "\n            signingConfig signingConfigs.release"
+                  + release_content
+              )
+
+          content = (
+              content[:release_block[1] + 1]
+              + release_content
+              + content[release_block[2]:]
+          )
+
+          path.write_text(content)
+
+          print("Android release signing configured successfully.")
+          PY
+
+          # Manamarina fa tafapetraka ny signing configuration
+          grep -q "signingConfigs.release" android/app/build.gradle
+
+          echo "Android release signing verified successfully."
+
+      # 9. Build Production Standalone APK
       - name: Build LifeArtStaff Production APK
         run: |
           cd android
@@ -126,7 +277,7 @@ jobs:
             --no-daemon \
             --stacktrace
 
-      # 12. Manamarina APK
+      # 10. Manamarina APK
       - name: Verify Production APK
         run: |
           set -e
@@ -145,7 +296,7 @@ jobs:
 
           ls -lh "$APK"
 
-      # 13. Manamarina APK signature
+      # 11. Manamarina APK signature
       - name: Verify APK signature
         run: |
           set -e
@@ -164,7 +315,7 @@ jobs:
 
           echo "APK signature verification successful."
 
-      # 14. Manamarina fa misy JavaScript bundle
+      # 12. Manamarina JavaScript bundle
       - name: Verify standalone JavaScript bundle
         run: |
           set -e
@@ -175,13 +326,13 @@ jobs:
 
           echo "Standalone JavaScript bundle verified."
 
-      # 15. Manala keystore amin'ny runner
+      # 13. Manala keystore amin'ny runner
       - name: Cleanup signing credentials
         if: always()
         run: |
           rm -f android/app/upload-keystore.jks
 
-      # 16. Upload Production APK
+      # 14. Mitahiry APK ao amin'ny GitHub Artifacts
       - name: Upload LifeArtStaff Production APK
         uses: actions/upload-artifact@v4
         with:
