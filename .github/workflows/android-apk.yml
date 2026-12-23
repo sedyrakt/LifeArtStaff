@@ -1,0 +1,310 @@
+name: LifeArtStaff Android Production APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  android-build:
+    name: Build LifeArtStaff Standalone Production APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_KEYSTORE_FILE: "@sederarakoto__LifeArtStaff.jks"
+
+    steps:
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Node.js 22
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # 3. Setup Java 17
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # 4. Setup Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
+
+      # 5. Install npm dependencies
+      - name: Install npm dependencies
+        run: npm ci
+
+      # 6. Verify Expo configuration
+      - name: Verify Expo configuration
+        run: |
+          set -e
+          npx expo --version
+          npx expo config --type public
+
+      # 7. Generate Android native project (clean)
+      - name: Generate Android native project
+        run: |
+          set -e
+          npx expo prebuild --platform android --clean --no-install --non-interactive
+
+      # 8. Configure Android release signing
+      - name: Configure Android release signing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking Android signing secrets..."
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "ERROR: Missing Android signing secrets."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="android/app/$ANDROID_KEYSTORE_FILE"
+
+          if [ ! -d android/app ]; then
+            echo "ERROR: android/app directory not found."
+            exit 1
+          fi
+
+          echo "Decoding Android keystore..."
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "ERROR: Keystore file is empty."
+            exit 1
+          fi
+
+          echo "Keystore decoded successfully ($(wc -c < "$KEYSTORE_PATH") bytes)."
+
+          echo "Verifying keystore credentials..."
+
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null 2>&1; then
+            echo "Diagnostic: listing entries with provided storepass..."
+            keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>&1 | grep -iE "alias|keystore type|exception|incorrect|tampered" || true
+            echo "ERROR: Invalid keystore password or alias."
+            exit 1
+          fi
+
+          echo "Keystore password and alias verified."
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("android/app/build.gradle")
+
+          if not path.exists():
+              raise RuntimeError("android/app/build.gradle not found")
+
+          content = path.read_text()
+
+          def matching_brace(text, opening):
+              depth = 0
+              for i in range(opening, len(text)):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+              raise RuntimeError("Unclosed Gradle block")
+
+          def locate_block(text, pattern, start=0, limit=None):
+              if limit is None:
+                  limit = len(text)
+              match = re.search(pattern, text[start:limit])
+              if not match:
+                  return None
+              block_start = start + match.start()
+              opening = text.find("{", block_start, limit)
+              if opening == -1:
+                  raise RuntimeError("Opening brace not found: " + pattern)
+              closing = matching_brace(text, opening)
+              if closing > limit:
+                  raise RuntimeError("Gradle block exceeds parent block")
+              return block_start, opening, closing
+
+          android_block = locate_block(content, r"\bandroid\s*\{")
+          if not android_block:
+              raise RuntimeError("android block not found")
+
+          signing_code = """
+                  release {
+                      storeFile file(System.getenv("ANDROID_KEYSTORE_FILE"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+          """
+
+          signing_block = locate_block(
+              content,
+              r"\bsigningConfigs\s*\{",
+              android_block[1] + 1,
+              android_block[2]
+          )
+
+          if signing_block:
+              release_signing = locate_block(
+                  content,
+                  r"\brelease\s*\{",
+                  signing_block[1] + 1,
+                  signing_block[2]
+              )
+              if release_signing:
+                  content = (
+                      content[:release_signing[1] + 1]
+                      + "\n"
+                      + signing_code
+                      + "\n                "
+                      + content[release_signing[2]:]
+                  )
+              else:
+                  content = (
+                      content[:signing_block[2]]
+                      + "\n"
+                      + signing_code
+                      + "\n            "
+                      + content[signing_block[2]:]
+                  )
+          else:
+              build_types = locate_block(
+                  content,
+                  r"\bbuildTypes\s*\{",
+                  android_block[1] + 1,
+                  android_block[2]
+              )
+              if not build_types:
+                  raise RuntimeError("buildTypes block not found")
+              new_signing = """
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("ANDROID_KEYSTORE_FILE"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+
+          """
+              content = content[:build_types[0]] + new_signing + content[build_types[0]:]
+
+          android_block = locate_block(content, r"\bandroid\s*\{")
+          build_types = locate_block(
+              content,
+              r"\bbuildTypes\s*\{",
+              android_block[1] + 1,
+              android_block[2]
+          )
+          if not build_types:
+              raise RuntimeError("buildTypes block not found")
+
+          release_block = locate_block(
+              content,
+              r"\brelease\s*\{",
+              build_types[1] + 1,
+              build_types[2]
+          )
+          if not release_block:
+              raise RuntimeError("Release block not found inside buildTypes")
+
+          release_body = content[release_block[1] + 1:release_block[2]]
+          release_body = re.sub(r"(?m)^[ \t]*signingConfig\s+.*(?:\r?\n|$)", "", release_body)
+          release_body = "\n            signingConfig signingConfigs.release\n" + release_body
+
+          content = content[:release_block[1] + 1] + release_body + content[release_block[2]:]
+          path.write_text(content)
+          print("Release signing configured successfully.")
+          PY
+
+          grep -q "signingConfigs.release" android/app/build.gradle
+          grep -q "ANDROID_KEYSTORE_PASSWORD" android/app/build.gradle
+          echo "Android release signing verified."
+
+      # 9. Build Production Standalone APK
+      - name: Build LifeArtStaff Production APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      # 10. Verify Production APK
+      - name: Verify Production APK
+        run: |
+          set -e
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Production APK not found."
+            find android/app/build/outputs -type f || true
+            exit 1
+          fi
+          echo "======================================"
+          echo "LifeArtStaff Production APK generated"
+          echo "======================================"
+          ls -lh "$APK"
+
+      # 11. Verify APK signature
+      - name: Verify APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          echo "APK signature verification successful."
+
+      # 12. Verify standalone JavaScript bundle & TFLite model
+      - name: Verify standalone JavaScript bundle & TFLite model
+        run: |
+          set -e
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+                    if ! unzip -l "$APK" | grep -F "assets/index.android.bundle"; then
+            echo "ERROR: JavaScript bundle not found."
+            exit 1
+          fi
+          if ! unzip -v "$APK" | grep -i "face_recognizer"; then
+            echo "WARNING: face_recognizer asset not explicitly named (may be hashed by Metro)."
+          fi
+          echo "Standalone bundle and assets verified."
+
+      # 13. Cleanup signing credentials
+      - name: Cleanup signing credentials
+        if: always()
+        run: |
+          rm -f "android/app/@sederarakoto__LifeArtStaff.jks"
+          echo "Signing credentials cleaned up."
+
+      # 14. Upload Production APK
+      - name: Upload LifeArtStaff Production APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LifeArtStaff-Production-Standalone-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
